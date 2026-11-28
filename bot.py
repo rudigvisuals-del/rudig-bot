@@ -13,7 +13,9 @@ import logging
 import os
 import random
 import re
+import shutil
 import sqlite3
+import tempfile
 import time
 from collections import defaultdict, deque
 from datetime import datetime, timedelta
@@ -68,7 +70,6 @@ TZ = ZoneInfo(os.environ.get("TIMEZONE", "Asia/Tehran"))
 DB_PATH = os.environ.get("DB_PATH", "rudig.db")
 STYLES_ON = os.environ.get("BUTTON_STYLES", "1") != "0"
 SPAM_LIMIT = int(os.environ.get("SPAM_LIMIT", "8"))
-STORAGE_CHAT = _chat_ref(os.environ.get("STORAGE_CHAT", ""))
 WELCOME = os.environ.get(
     "WELCOME_TEXT",
     "سلام 👋\nاینجا آهنگ‌های کامل کانال برات فرستاده می‌شه.\n"
@@ -376,70 +377,18 @@ async def refresh_post(bot, post_id):
             log.warning("refresh failed: %s", e)
 
 
-# ───────────────────────────── آماده‌سازی فایل آهنگ ─────────────────────────────
-
-async def make_thumb(bot, cover_id):
-    try:
-        buf = io.BytesIO()
-        await bot.download(cover_id, destination=buf)
-        data = buf.getvalue()
-        try:
-            from PIL import Image
-            im = Image.open(io.BytesIO(data)).convert("RGB")
-            im.thumbnail((320, 320))
-            out = io.BytesIO()
-            im.save(out, "JPEG", quality=85)
-            data = out.getvalue()
-        except Exception:
-            pass
-        return BufferedInputFile(data, filename="cover.jpg")
-    except Exception:
-        return None
-
-
-async def retag(bot, v, title, artist, cover_id, store_chat):
-    """نام آهنگ، خواننده و کاور را روی خود فایل می‌نویسد. در صورت خطا همان فایل اصلی می‌ماند."""
-    ftype = v["file_type"]
-    if ftype == "voice":
-        return v["file_id"], "voice"
-    if ftype == "document" and not (v.get("mime") or "").startswith("audio"):
-        return v["file_id"], ftype
-    if v.get("size", 0) > 20 * 1024 * 1024:
-        return v["file_id"], ftype  # محدودیت دانلود Bot API
-    try:
-        buf = io.BytesIO()
-        await bot.download(v["file_id"], destination=buf)
-        name = v.get("name") or f"{title}.mp3"
-        thumb = await make_thumb(bot, cover_id) if cover_id else None
-        for th in ([thumb, None] if thumb else [None]):
-            try:
-                msg = await bot.send_audio(store_chat, BufferedInputFile(buf.getvalue(), filename=name),
-                                           title=title, performer=artist or None, thumbnail=th)
-                fid = msg.audio.file_id
-                try:
-                    await msg.delete()
-                except Exception:
-                    pass
-                return fid, "audio"
-            except TelegramBadRequest:
-                continue
-    except Exception:
-        log.exception("retag failed")
-    return v["file_id"], ftype
-
+# ───────────────────────────── ساخت پست در دیتابیس ─────────────────────────────
 
 async def create_post(bot, data, admin_chat, status, run_at=None, by=0):
-    cover = data.get("cover")
+    """فایل‌ها دست‌نخورده می‌مانند؛ فقط شناسه‌ی فایل تلگرام ذخیره می‌شود."""
     post_id = ex(
         "INSERT INTO posts(kind,media_type,media_id,title,artist,code,button_on,status,created_at,run_at,created_by)"
         " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
         data["kind"], data["media_type"], data["media_id"], data["title"], data["artist"], data["code"],
         1 if data["button_on"] else 0, status, now_ts(), run_at, by)
-    store = STORAGE_CHAT or admin_chat
     for i, v in enumerate(data.get("versions", [])):
-        fid, ft = await retag(bot, v, data["title"], data["artist"], cover, store)
         ex("INSERT INTO songs(post_id,pos,label,file_id,file_type) VALUES(?,?,?,?,?)",
-           post_id, i, v.get("label", ""), fid, ft)
+           post_id, i, v.get("label", ""), v["file_id"], v["file_type"])
     return post_id
 
 
@@ -714,7 +663,6 @@ class NP(StatesGroup):
     code = State()
     vfile = State()
     vlabel = State()
-    cover = State()
     when = State()
 
 
@@ -883,7 +831,8 @@ def home_text():
 
 def home_kb():
     return kb(
-        [B("🟢 ساخت پست جدید", "p:new", style="success")],
+        [B("⚡ پست سریع", "p:quick", style="success")],
+        [B("🟢 ساخت پست کامل", "p:new", style="primary"), B("✂️ برش و ویس", "p:cut", style="primary")],
         [B("🎵 آهنگ‌ها", "p:list:0", style="primary"), B("📊 آمار", "p:stats", style="primary")],
         [B("📎 پیام پیوست", "p:attach", style="primary"), B("📣 پیام همگانی", "p:bc", style="primary")],
         [B("📢 عضویت اجباری", "p:fj", style="primary"), B("📡 کانال‌های مدیریت‌شده", "p:mc", style="primary")],
@@ -1089,20 +1038,7 @@ async def np_more(cb: CallbackQuery, state: FSMContext):
 
 
 @admin.callback_query(F.data == "vm:done")
-async def np_vdone(cb: CallbackQuery, state: FSMContext):
-    await state.set_state(NP.cover)
-    await show(cb, "کاور آهنگ را بفرستید (اختیاری، روی فایل آهنگ می‌نشیند).",
-               kb([B("⏭ بدون کاور", "cov:skip")], [B("✖ لغو", "x:cancel", style="danger")]))
-
-
-@admin.message(NP.cover, F.photo)
-async def np_cover(m: Message, state: FSMContext, bot: Bot):
-    await state.update_data(cover=m.photo[-1].file_id)
-    await np_review(m, state, bot)
-
-
-@admin.callback_query(NP.cover, F.data == "cov:skip")
-async def np_cover_skip(cb: CallbackQuery, state: FSMContext, bot: Bot):
+async def np_vdone(cb: CallbackQuery, state: FSMContext, bot: Bot):
     await np_review(cb, state, bot)
 
 
@@ -1332,11 +1268,26 @@ async def pv_add(cb: CallbackQuery, state: FSMContext):
     await show(cb, "فایل آهنگ کامل را بفرستید.", CANCEL_KB)
 
 
+def add_version(pid, info, label):
+    pos = q1("SELECT COALESCE(MAX(pos),-1)+1 c FROM songs WHERE post_id=?", pid)["c"]
+    ex("INSERT INTO songs(post_id,pos,label,file_id,file_type) VALUES(?,?,?,?,?)",
+       pid, pos, label, info["file_id"], info["file_type"])
+    ex("UPDATE posts SET button_on=1 WHERE id=?", pid)
+    return q1("SELECT COUNT(*) c FROM songs WHERE post_id=?", pid)["c"]
+
+
 @admin.message(PV.file)
-async def pv_file(m: Message, state: FSMContext):
+async def pv_file(m: Message, state: FSMContext, bot: Bot):
     info = file_info(m)
     if not info:
         await m.answer("فایل صوتی بفرستید.", reply_markup=CANCEL_KB)
+        return
+    d = await state.get_data()
+    if d.get("quick"):
+        n = add_version(d["pid"], info, "")
+        await state.clear()
+        await refresh_post(bot, d["pid"])
+        await m.answer(f"✅ نسخه {n} اضافه شد و دکمه‌اش زیر پست آمد.", reply_markup=quick_after_kb(d["pid"], n))
         return
     await state.update_data(info=info)
     await state.set_state(PV.label)
@@ -1346,12 +1297,8 @@ async def pv_file(m: Message, state: FSMContext):
 async def pv_finish(target, state, bot, label):
     d = await state.get_data()
     pid = d["pid"]
-    p = q1("SELECT * FROM posts WHERE id=?", pid)
     chat = target.message.chat.id if isinstance(target, CallbackQuery) else target.chat.id
-    fid, ft = await retag(bot, d["info"], p["title"], p["artist"], None, STORAGE_CHAT or chat)
-    pos = q1("SELECT COALESCE(MAX(pos),-1)+1 c FROM songs WHERE post_id=?", pid)["c"]
-    ex("INSERT INTO songs(post_id,pos,label,file_id,file_type) VALUES(?,?,?,?,?)", pid, pos, label, fid, ft)
-    ex("UPDATE posts SET button_on=1 WHERE id=?", pid)
+    add_version(pid, d["info"], label)
     await state.clear()
     await refresh_post(bot, pid)
     text, markup = post_panel(pid)
@@ -2046,6 +1993,270 @@ async def set_join_log(m: Message):
 async def set_dl_log(m: Message):
     ss("dl_log", m.chat.id)
     await m.answer("✅ این گروه به‌عنوان «لاگ دانلود» تنظیم شد.")
+
+
+# ───────────────────────────── پست سریع ─────────────────────────────
+
+class QP(StatesGroup):
+    media = State()
+    meta = State()
+    file = State()
+
+
+class CUT(StatesGroup):
+    file = State()
+    rng = State()
+
+
+def parse_meta(text):
+    parts = [p.strip() for p in (text or "").split("|")]
+    title = parts[0] if parts and parts[0] else None
+    artist = parts[1] if len(parts) > 1 else ""
+    code = parts[2] if len(parts) > 2 and parts[2] else None
+    return title, artist, code
+
+
+def media_of(m: Message):
+    if m.video:
+        return "video", m.video.file_id
+    if m.voice:
+        return "voice", m.voice.file_id
+    if m.audio:
+        return "audio", m.audio.file_id
+    if m.photo:
+        return "photo", m.photo[-1].file_id
+    return None, None
+
+
+def quick_after_kb(pid, n):
+    return kb([B("➕ نسخه دوم" if n == 1 else "➕ نسخه بعدی", f"pq:{pid}", style="success")],
+              [B("🎵 مدیریت پست", f"p:post:{pid}", style="primary"), B("⚡ پست سریع", "p:quick", style="primary")],
+              HOME_ROW)
+
+
+QP_HELP = ("نام آهنگ | نام خواننده | کد\n(خواننده و کد اختیاری است؛ کد را خالی بگذارید تا ربات بسازد.)")
+
+
+@admin.callback_query(F.data == "p:quick")
+async def qp_start(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await state.set_state(QP.media)
+    await show(cb, "⚡ <b>پست سریع</b>\nفایل پیش‌نمایش (ویدیو، ویس، آهنگ یا عکس) را بفرستید و توی کپشنش بنویسید:\n"
+                   f"<code>{QP_HELP}</code>", CANCEL_KB)
+
+
+@admin.message(QP.media)
+async def qp_media(m: Message, state: FSMContext):
+    mt, fid = media_of(m)
+    if not mt:
+        await m.answer("ویدیو، ویس، آهنگ یا عکس بفرستید.", reply_markup=CANCEL_KB)
+        return
+    title, artist, code = parse_meta(m.caption)
+    await state.set_data({"media_type": mt, "media_id": fid, "title": title, "artist": artist, "code": code})
+    await state.set_state(QP.file)
+    await m.answer("حالا آهنگ کامل را بفرستید 🎧\n(اگر کپشن ننوشتید، نام و خواننده از خود فایل خوانده می‌شود.)",
+                   reply_markup=CANCEL_KB)
+
+
+@admin.message(QP.meta, F.text)
+async def qp_meta(m: Message, state: FSMContext):
+    title, artist, code = parse_meta(m.text)
+    if not title:
+        await m.answer("نام آهنگ را بنویسید.", reply_markup=CANCEL_KB)
+        return
+    await state.update_data(title=title, artist=artist, code=code)
+    await state.set_state(QP.file)
+    await m.answer("حالا آهنگ کامل را بفرستید 🎧", reply_markup=CANCEL_KB)
+
+
+@admin.message(QP.file)
+async def qp_file(m: Message, state: FSMContext, bot: Bot):
+    info = file_info(m)
+    if not info:
+        await m.answer("فایل آهنگ را بفرستید (Audio یا فایل).", reply_markup=CANCEL_KB)
+        return
+    d = await state.get_data()
+    title = d.get("title")
+    artist = d.get("artist") or ""
+    if m.audio:
+        title = title or m.audio.title
+        artist = artist or (m.audio.performer or "")
+    if not title:
+        title = os.path.splitext(info.get("name") or "")[0] or "آهنگ"
+    code = d.get("code")
+    note = ""
+    if not code or q1("SELECT 1 FROM posts WHERE lower(code)=lower(?) AND status!='deleted'", code):
+        if code:
+            note = f"\n(کد «{esc(code)}» قبلاً بود؛ کد جدید ساخته شد.)"
+        code = next_code()
+    data = {"kind": d["media_type"], "media_type": d["media_type"], "media_id": d["media_id"],
+            "title": title, "artist": artist, "code": code, "button_on": True,
+            "versions": [dict(info, label="")]}
+    wait = await m.answer("⏳ در حال انتشار...")
+    post_id = await create_post(bot, data, m.chat.id, "draft", by=m.from_user.id)
+    errs = await publish_post(bot, post_id)
+    await state.clear()
+    if errs:
+        await wait.edit_text("⚠️ مشکل در انتشار:\n" + "\n".join(esc(e) for e in errs),
+                             reply_markup=kb([B("🎵 مدیریت پست", f"p:post:{post_id}")], HOME_ROW))
+        return
+    await wait.edit_text(f"✅ منتشر شد\n<b>{esc(title)}</b> · کد: {esc(code)}{note}",
+                         reply_markup=quick_after_kb(post_id, 1))
+
+
+@admin.callback_query(F.data.startswith("pq:"))
+async def pq_start(cb: CallbackQuery, state: FSMContext):
+    pid = int(cb.data[3:])
+    n = q1("SELECT COUNT(*) c FROM songs WHERE post_id=?", pid)["c"]
+    if n >= 8:
+        await cb.answer("حداکثر ۸ نسخه", show_alert=True)
+        return
+    await state.set_state(PV.file)
+    await state.set_data({"pid": pid, "quick": True})
+    await show(cb, f"فایل آهنگ نسخه {n + 1} را بفرستید.", CANCEL_KB)
+
+
+# ───────────────────────────── برش آهنگ و تبدیل به ویس (فقط ادمین) ─────────────────────────────
+
+CUT_LOCK = asyncio.Lock()      # هر بار فقط یک برش، برای کم‌فشار ماندن هاست
+LAST_CUT = {}
+MAX_CUT_SECONDS = 180
+MAX_DOWNLOAD = 20 * 1024 * 1024  # محدودیت دانلود Bot API
+
+
+def ffmpeg_path():
+    p = shutil.which("ffmpeg")
+    if p:
+        return p
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return None
+
+
+def _secs(tok):
+    total = 0.0
+    for p in tok.split(":"):
+        total = total * 60 + float(p)
+    return total
+
+
+def parse_range(text):
+    s = (text or "").translate(FA_DIGITS).strip()
+    m = re.fullmatch(r"([\d:.]+)\s*(?:-|–|—|~|تا)\s*([\d:.]+)", s)
+    if not m:
+        return None
+    try:
+        a, b = _secs(m.group(1)), _secs(m.group(2))
+    except ValueError:
+        return None
+    if a < 0 or b - a < 1 or b - a > MAX_CUT_SECONDS:
+        return None
+    return a, b
+
+
+def fmt_sec(x):
+    x = int(x)
+    return f"{x // 60}:{x % 60:02d}"
+
+
+async def cut_to_voice(bot, info, start, end):
+    ff = ffmpeg_path()
+    if not ff:
+        raise RuntimeError("ffmpeg روی هاست نصب نیست (imageio-ffmpeg را به requirements.txt اضافه کنید).")
+    dur = end - start
+    with tempfile.TemporaryDirectory() as td:
+        src = os.path.join(td, "in")
+        out = os.path.join(td, "out.ogg")
+        await bot.download(info["file_id"], destination=src, timeout=120)
+        cmd = [ff, "-y", "-ss", str(start), "-t", str(dur), "-i", src, "-vn",
+               "-af", f"afade=t=in:d=0.4,afade=t=out:st={max(0.0, dur - 0.7):.2f}:d=0.7",
+               "-c:a", "libopus", "-b:a", "128k", "-application", "audio", out]
+        proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.DEVNULL,
+                                                    stderr=asyncio.subprocess.PIPE)
+        try:
+            _, err = await asyncio.wait_for(proc.communicate(), timeout=120)
+        except asyncio.TimeoutError:
+            proc.kill()
+            raise RuntimeError("برش بیش از حد طول کشید.")
+        if proc.returncode != 0 or not os.path.exists(out):
+            raise RuntimeError((err or b"").decode(errors="ignore")[-200:] or "ffmpeg ناموفق بود")
+        with open(out, "rb") as f:
+            return f.read()
+
+
+async def run_cut(bot, chat_id, uid, info, start, end):
+    note = await bot.send_message(chat_id, "⏳ در حال برش...")
+    try:
+        async with CUT_LOCK:
+            data = await cut_to_voice(bot, info, start, end)
+        msg = await bot.send_voice(
+            chat_id, BufferedInputFile(data, filename="preview.ogg"),
+            caption=f"✂️ {fmt_sec(start)} تا {fmt_sec(end)}",
+            reply_markup=kb([B("📤 استفاده در پست", "cut:use", style="success")]))
+        LAST_CUT[uid] = msg.voice.file_id
+        try:
+            await note.delete()
+        except Exception:
+            pass
+        await bot.send_message(chat_id, "بازه‌ی دیگری از همین آهنگ هم بنویسید، یا لغو کنید.", reply_markup=CANCEL_KB)
+    except Exception as e:
+        log.exception("cut failed")
+        await note.edit_text(f"⚠️ برش ناموفق بود: {esc(str(e)[:200])}")
+
+
+@admin.callback_query(F.data == "p:cut")
+async def cut_start(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await state.set_state(CUT.file)
+    await show(cb, "✂️ <b>برش و تبدیل به ویس</b>\nآهنگ را بفرستید (تا ۲۰ مگابایت).", CANCEL_KB)
+
+
+@admin.message(CUT.file)
+async def cut_file(m: Message, state: FSMContext):
+    info = file_info(m)
+    if not info or (info["file_type"] == "document" and not info["mime"].startswith("audio")):
+        await m.answer("فایل صوتی بفرستید.", reply_markup=CANCEL_KB)
+        return
+    if info["size"] > MAX_DOWNLOAD:
+        await m.answer("حجم فایل بیشتر از ۲۰ مگابایت است و ربات نمی‌تواند آن را دانلود کند.", reply_markup=CANCEL_KB)
+        return
+    await state.update_data(info=info)
+    await state.set_state(CUT.rng)
+    await m.answer("بازه‌ی برش را بنویسید، مثل <code>0:45-1:15</code>\nیا یکی از دکمه‌ها را بزنید.",
+                   reply_markup=kb([B("⏱ ۳۰ ثانیه‌ی اول", "cut:f30"), B("⏱ ۶۰ ثانیه‌ی اول", "cut:f60")],
+                                   [B("✖ لغو", "x:cancel", style="danger")]))
+
+
+@admin.callback_query(CUT.rng, F.data.in_({"cut:f30", "cut:f60"}))
+async def cut_first(cb: CallbackQuery, state: FSMContext, bot: Bot):
+    d = await state.get_data()
+    await cb.answer()
+    await run_cut(bot, cb.message.chat.id, cb.from_user.id, d["info"], 0, 30 if cb.data == "cut:f30" else 60)
+
+
+@admin.message(CUT.rng, F.text)
+async def cut_range(m: Message, state: FSMContext, bot: Bot):
+    r = parse_range(m.text)
+    if not r:
+        await m.answer(f"بازه معتبر نیست. نمونه: <code>0:45-1:15</code> (حداکثر {MAX_CUT_SECONDS} ثانیه)",
+                       reply_markup=CANCEL_KB)
+        return
+    d = await state.get_data()
+    await run_cut(bot, m.chat.id, m.from_user.id, d["info"], r[0], r[1])
+
+
+@admin.callback_query(F.data == "cut:use")
+async def cut_use(cb: CallbackQuery, state: FSMContext):
+    fid = LAST_CUT.get(cb.from_user.id)
+    if not fid:
+        await cb.answer("ویس پیدا نشد، دوباره برش بزنید.", show_alert=True)
+        return
+    await state.set_state(QP.meta)
+    await state.set_data({"media_type": "voice", "media_id": fid})
+    await cb.answer()
+    await cb.message.answer("این ویس پیش‌نمایش پست می‌شود. بنویسید:\n<code>" + QP_HELP + "</code>", reply_markup=CANCEL_KB)
 
 
 # ───────────────────────────── راه‌اندازی ─────────────────────────────
