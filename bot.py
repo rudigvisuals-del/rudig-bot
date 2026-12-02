@@ -117,6 +117,10 @@ CREATE TABLE IF NOT EXISTS attach(
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS admins(id INTEGER PRIMARY KEY);
 """)
+try:
+    db.execute("ALTER TABLE songs ADD COLUMN ai INTEGER")
+except sqlite3.OperationalError:
+    pass
 
 
 def q(sql, *a):
@@ -133,7 +137,8 @@ def ex(sql, *a):
 
 DEFAULTS = {"force_on": "1", "rotate_every": "2", "post_counter": "0", "protect": "0",
             "attach_mode": "all", "attach_idx": "0", "attach_ttl": "0",
-            "spam_limit": str(SPAM_LIMIT)}
+            "spam_limit": str(SPAM_LIMIT), "base_ai": "0", "base_normal": "0",
+            "lc_code": "", "lc_posts": "0"}
 
 
 def gs(key, default=None):
@@ -703,6 +708,15 @@ class ADM(StatesGroup):
     add = State()
 
 
+class LC(StatesGroup):
+    val = State()
+
+
+class BASE(StatesGroup):
+    ai = State()
+    normal = State()
+
+
 # ───────────────────────────── کاربر عادی ─────────────────────────────
 
 def welcome_kb():
@@ -826,7 +840,7 @@ def home_text():
     blocked = q1("SELECT COUNT(*) c FROM users WHERE blocked=1")["c"]
     return (f"⚙️ <b>پنل مدیریت Rudig Sounds</b>\n━━━━━━━━━━━━━━\n"
             f"کاربران: {users} (امروز +{new_today}) | دانلود امروز: {dl_today}\n"
-            f"پست‌ها: {posts} | بلاک‌شده: {blocked}")
+            f"پست‌ها: {posts} | بلاک‌شده: {blocked}" + last_code_line())
 
 
 def home_kb():
@@ -936,6 +950,40 @@ def next_code():
         if not q1("SELECT 1 FROM posts WHERE lower(code)=lower(?) AND status!='deleted'", c):
             return c
         n += 1
+
+
+def last_code():
+    n = q1("SELECT COUNT(*) c FROM posts WHERE status!='deleted'")["c"]
+    man = gs("lc_code", "")
+    if man and int(gs("lc_posts", "0")) == n:
+        return man
+    r = q1("SELECT code FROM posts WHERE status!='deleted' AND code IS NOT NULL AND code!='' ORDER BY id DESC LIMIT 1")
+    return r["code"] if r else man
+
+
+def last_code_line():
+    c = last_code()
+    return f"\n🔖 آخرین کد: <b>{esc(c)}</b>" if c else "\n🔖 هنوز کدی ثبت نشده"
+
+
+AI_Q = "🤖 این آهنگ هوش مصنوعیه؟"
+
+
+def ai_rows(sids):
+    rows = []
+    for i, sid in enumerate(sids, 1):
+        t = "" if len(sids) == 1 else f" (نسخه {i})"
+        rows.append([B(f"🤖 هوش مصنوعی{t}", f"ai:{sid}:1", style="primary"),
+                     B(f"🎤 معمولی{t}", f"ai:{sid}:0", style="success")])
+    return rows
+
+
+def ai_tag(v):
+    return "🤖 AI" if v == 1 else ("🎤 معمولی" if v == 0 else "❔ نامشخص")
+
+
+def post_sids(pid):
+    return [r["id"] for r in q("SELECT id FROM songs WHERE post_id=? AND ai IS NULL ORDER BY pos,id", pid)]
 
 
 @admin.message(NP.artist, F.text)
@@ -1072,7 +1120,13 @@ async def rv_pub(cb: CallbackQuery, state: FSMContext, bot: Bot):
     errs = await publish_post(bot, post_id)
     await state.clear()
     msg = "✅ پست منتشر شد." if not errs else "⚠️ مشکل در انتشار:\n" + "\n".join(esc(e) for e in errs)
-    await bot.send_message(cb.message.chat.id, msg, reply_markup=kb([B("🎵 مدیریت این پست", f"p:post:{post_id}")], HOME_ROW))
+    rows = []
+    sids = post_sids(post_id)
+    if not errs and sids:
+        msg += f"\n\n{AI_Q}"
+        rows = ai_rows(sids)
+    await bot.send_message(cb.message.chat.id, msg,
+                           reply_markup=kb(*rows, [B("🎵 مدیریت این پست", f"p:post:{post_id}")], HOME_ROW))
 
 
 @admin.callback_query(F.data == "rv:sched")
@@ -1161,6 +1215,7 @@ def post_panel(post_id):
             f"کد: {esc(p['code'] or '')}\n"
             f"دکمه‌ی دانلود: {'🟢 روشن' if p['button_on'] else '🔴 خاموش'}\n"
             f"نسخه‌ها: {len(songs)} | کل دانلود: {total}\n"
+            f"نوع: {' · '.join(ai_tag(x['ai']) for x in songs) or '—'}\n"
             f"وضعیت: {p['status']}")
     return text, kb(
         [B("✏️ عنوان", f"pe:{post_id}:title"), B("✏️ خواننده", f"pe:{post_id}:artist"), B("✏️ کد", f"pe:{post_id}:code")],
@@ -1225,10 +1280,11 @@ async def pv_panel(cb: CallbackQuery, state: FSMContext):
     rows = []
     for i, s in enumerate(songs, 1):
         rows.append([B(f"{i}. {s['label'] or 'بدون نام'} ({s['downloads']})", f"pvn:{s['id']}"),
+                     B(ai_tag(s["ai"]), f"aic:{s['id']}"),
                      B("🏷", f"pvl:{s['id']}", style="primary"), B("🗑", f"pvd:{s['id']}", style="danger")])
     rows.append([B("➕ افزودن نسخه", f"pva:{pid}", style="success")])
     rows.append([B("↩️ بازگشت", f"p:post:{pid}")])
-    await show(cb, "🎧 <b>نسخه‌ها</b>\n(🏷 تغییر نام، 🗑 حذف)", kb(*rows))
+    await show(cb, "🎧 <b>نسخه‌ها</b>\n(🏷 تغییر نام، 🗑 حذف، دکمه‌ی نوع: تغییر AI/معمولی)", kb(*rows))
 
 
 @admin.callback_query(F.data.startswith("pvn:"))
@@ -1270,10 +1326,10 @@ async def pv_add(cb: CallbackQuery, state: FSMContext):
 
 def add_version(pid, info, label):
     pos = q1("SELECT COALESCE(MAX(pos),-1)+1 c FROM songs WHERE post_id=?", pid)["c"]
-    ex("INSERT INTO songs(post_id,pos,label,file_id,file_type) VALUES(?,?,?,?,?)",
-       pid, pos, label, info["file_id"], info["file_type"])
+    sid = ex("INSERT INTO songs(post_id,pos,label,file_id,file_type) VALUES(?,?,?,?,?)",
+             pid, pos, label, info["file_id"], info["file_type"])
     ex("UPDATE posts SET button_on=1 WHERE id=?", pid)
-    return q1("SELECT COUNT(*) c FROM songs WHERE post_id=?", pid)["c"]
+    return q1("SELECT COUNT(*) c FROM songs WHERE post_id=?", pid)["c"], sid
 
 
 @admin.message(PV.file)
@@ -1284,10 +1340,11 @@ async def pv_file(m: Message, state: FSMContext, bot: Bot):
         return
     d = await state.get_data()
     if d.get("quick"):
-        n = add_version(d["pid"], info, "")
+        n, sid = add_version(d["pid"], info, "")
         await state.clear()
         await refresh_post(bot, d["pid"])
-        await m.answer(f"✅ نسخه {n} اضافه شد و دکمه‌اش زیر پست آمد.", reply_markup=quick_after_kb(d["pid"], n))
+        await m.answer(f"✅ نسخه {n} اضافه شد و دکمه‌اش زیر پست آمد.\n\n{AI_Q}",
+                       reply_markup=quick_after_kb(d["pid"], n, [sid]))
         return
     await state.update_data(info=info)
     await state.set_state(PV.label)
@@ -1298,11 +1355,12 @@ async def pv_finish(target, state, bot, label):
     d = await state.get_data()
     pid = d["pid"]
     chat = target.message.chat.id if isinstance(target, CallbackQuery) else target.chat.id
-    add_version(pid, d["info"], label)
+    n, sid = add_version(pid, d["info"], label)
     await state.clear()
     await refresh_post(bot, pid)
     text, markup = post_panel(pid)
-    await bot.send_message(chat, "✅ نسخه اضافه شد.\n\n" + text, reply_markup=markup)
+    await bot.send_message(chat, "✅ نسخه اضافه شد.\n\n" + text + f"\n\n{AI_Q}",
+                           reply_markup=kb(*ai_rows([sid]), *markup.inline_keyboard))
 
 
 @admin.callback_query(PV.label, F.data == "pvs:skip")
@@ -1338,6 +1396,17 @@ async def pd_do(cb: CallbackQuery, bot: Bot):
 
 # ───────────────────────────── آمار ─────────────────────────────
 
+def digits(t):
+    return int((t or "").translate(str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")).strip())
+
+
+def song_counts():
+    base_ai, base_n = int(gs("base_ai", "0")), int(gs("base_normal", "0"))
+    r = q1("SELECT SUM(ai=1) a, SUM(ai=0) n, SUM(ai IS NULL) u FROM songs s JOIN posts p ON p.id=s.post_id "
+           "WHERE p.status!='deleted'")
+    return base_ai, base_n, r["a"] or 0, r["n"] or 0, r["u"] or 0
+
+
 @admin.callback_query(F.data == "p:stats")
 async def p_stats(cb: CallbackQuery):
     users = q1("SELECT COUNT(*) c FROM users")["c"]
@@ -1346,6 +1415,15 @@ async def p_stats(cb: CallbackQuery):
     dl_t = q1("SELECT COUNT(*) c FROM downloads WHERE ts>=?", day_start())["c"]
     dl_w = q1("SELECT COUNT(*) c FROM downloads WHERE ts>=?", day_start(6))["c"]
     dl_all = q1("SELECT COUNT(*) c FROM downloads")["c"]
+    base_ai, base_n, bot_ai, bot_n, unl = song_counts()
+    tot_ai, tot_n = base_ai + bot_ai, base_n + bot_n
+    singers = q("SELECT COALESCE(NULLIF(TRIM(p.artist),''),'بدون خواننده') a, COALESCE(SUM(s.ai=1),0) x, COALESCE(SUM(s.ai=0),0) y, "
+                "COALESCE(SUM(s.ai IS NULL),0) z FROM songs s JOIN posts p ON p.id=s.post_id WHERE p.status!='deleted' "
+                "GROUP BY a ORDER BY COUNT(*) DESC LIMIT 25")
+    sl = []
+    for r in singers:
+        part = f"🤖 {r['x']} · 🎤 {r['y']}" + (f" · ❔ {r['z']}" if r["z"] else "")
+        sl.append(f"• {esc(r['a'])}: {part}")
     top = q("SELECT p.title, p.code, s.label, s.downloads FROM songs s JOIN posts p ON p.id=s.post_id "
             "WHERE p.status!='deleted' ORDER BY s.downloads DESC LIMIT 10")
     lines = [f"{i}. {esc(t['title'])}" + (f" ({esc(t['label'])})" if t["label"] else "") + f" — {t['downloads']}"
@@ -1353,8 +1431,121 @@ async def p_stats(cb: CallbackQuery):
     text = (f"📊 <b>آمار</b>\n━━━━━━━━━━━━━━\n"
             f"کاربران: {users} | امروز: +{today} | هفته: +{week}\n"
             f"دانلود: امروز {dl_t} | هفته {dl_w} | کل {dl_all}\n\n"
+            f"🎼 <b>آهنگ‌ها (هر نسخه یک آهنگ)</b>\n"
+            f"کل: {tot_ai + tot_n + unl}\n"
+            f"🤖 هوش مصنوعی: {tot_ai}  |  🎤 معمولی: {tot_n}"
+            + (f"  |  ❔ بدون برچسب: {unl}" if unl else "") + "\n"
+            f"<i>(قبل از ربات: {base_ai} هوش مصنوعی + {base_n} معمولی · با ربات: {bot_ai} + {bot_n})</i>\n\n"
+            f"🎤 <b>به تفکیک خواننده (آهنگ‌های ثبت‌شده در ربات)</b>\n" + ("\n".join(sl) if sl else "—") + "\n\n"
             f"🔥 <b>پرطرفدارترین‌ها</b>\n" + ("\n".join(lines) if lines else "—"))
-    await show(cb, text, kb([B("📢 آمار عضویت اجباری", "p:fj", style="primary")], HOME_ROW))
+    rows = [[B("📢 آمار عضویت اجباری", "p:fj", style="primary")],
+            [B("🔢 ثبت تعداد قبلی", "st:base", style="primary")]]
+    if unl:
+        rows.insert(0, [B(f"❔ برچسب‌زنی ({unl})", "st:unl", style="success")])
+    await show(cb, text, kb(*rows, HOME_ROW))
+
+
+@admin.callback_query(F.data == "st:unl")
+async def st_unl(cb: CallbackQuery):
+    rows_db = q("SELECT s.id, s.label, p.title, p.artist FROM songs s JOIN posts p ON p.id=s.post_id "
+                "WHERE p.status!='deleted' AND s.ai IS NULL ORDER BY s.id LIMIT 8")
+    if not rows_db:
+        await show(cb, "✅ همه‌ی آهنگ‌ها برچسب دارند.", kb([B("↩️ آمار", "p:stats")], HOME_ROW))
+        return
+    rows = []
+    for r in rows_db:
+        nm = f"{r['title']}" + (f" ({r['label']})" if r["label"] else "")
+        rows.append([B(nm[:30], f"ai:n:{r['id']}"), B("🤖", f"ai:{r['id']}:1", style="primary"),
+                     B("🎤", f"ai:{r['id']}:0", style="success")])
+    await show(cb, "❔ <b>آهنگ‌های بدون برچسب</b>\n🤖 هوش مصنوعی · 🎤 معمولی", kb(*rows, [B("↩️ آمار", "p:stats")]))
+
+
+@admin.callback_query(F.data.regexp(r"^ai:\d+:[01]$"))
+async def ai_set(cb: CallbackQuery):
+    _, sid, v = cb.data.split(":")
+    ex("UPDATE songs SET ai=? WHERE id=?", int(v), int(sid))
+    msg = cb.message
+    old = getattr(msg, "reply_markup", None)
+    keep = []
+    for row in (old.inline_keyboard if old else []):
+        if not any((getattr(b_, "callback_data", None) or "").startswith(f"ai:{sid}:") for b_ in row):
+            keep.append(row)
+    in_unl = bool(msg.text and "بدون برچسب" in msg.text.split("\n")[0])
+    if in_unl:
+        await st_unl(cb)
+        return
+    text = getattr(msg, "html_text", None) or msg.text or ""
+    still = any((getattr(b_, "callback_data", None) or "").startswith("ai:") for row in keep for b_ in row)
+    if not still:
+        text = text.replace(AI_Q, "✅ برچسب ثبت شد")
+    try:
+        await msg.edit_text(text, reply_markup=Markup_from(keep))
+    except TelegramBadRequest:
+        pass
+    await cb.answer("🤖 هوش مصنوعی" if v == "1" else "🎤 معمولی")
+
+
+def Markup_from(rows):
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@admin.callback_query(F.data.regexp(r"^aic:\d+$"))
+async def ai_cycle(cb: CallbackQuery, state: FSMContext):
+    sid = int(cb.data[4:])
+    r = q1("SELECT post_id, ai FROM songs WHERE id=?", sid)
+    if not r:
+        await cb.answer()
+        return
+    nxt = {None: 1, 1: 0, 0: None}[r["ai"]]
+    ex("UPDATE songs SET ai=? WHERE id=?", nxt, sid)
+    cb.data = f"pv:{r['post_id']}"
+    await pv_panel(cb, state)
+
+
+@admin.callback_query(F.data.startswith("ai:n:"))
+async def ai_noop(cb: CallbackQuery):
+    await cb.answer()
+
+
+@admin.callback_query(F.data == "st:base")
+async def st_base(cb: CallbackQuery, state: FSMContext):
+    await state.set_state(BASE.ai)
+    await show(cb, f"🔢 تعداد آهنگ‌هایی که <b>قبل از ربات</b> گذاشته‌اید.\n"
+                   f"الان: {gs('base_ai')} هوش مصنوعی + {gs('base_normal')} معمولی\n\n"
+                   "اول تعداد آهنگ‌های <b>هوش مصنوعی</b> را بنویسید (مثلاً 20):", CANCEL_KB)
+
+
+@admin.message(BASE.ai, F.text)
+async def base_ai_in(m: Message, state: FSMContext):
+    try:
+        v = digits(m.text)
+    except ValueError:
+        await m.answer("فقط عدد بنویسید.", reply_markup=CANCEL_KB)
+        return
+    ss("base_ai", v)
+    await state.set_state(BASE.normal)
+    await m.answer("حالا تعداد آهنگ‌های <b>معمولی</b> را بنویسید (مثلاً 21):", reply_markup=CANCEL_KB)
+
+
+@admin.message(BASE.normal, F.text)
+async def base_n_in(m: Message, state: FSMContext):
+    try:
+        v = digits(m.text)
+    except ValueError:
+        await m.answer("فقط عدد بنویسید.", reply_markup=CANCEL_KB)
+        return
+    ss("base_normal", v)
+    await state.clear()
+    await m.answer(f"✅ ثبت شد: {gs('base_ai')} هوش مصنوعی + {gs('base_normal')} معمولی",
+                   reply_markup=kb([B("📊 آمار", "p:stats", style="primary")], HOME_ROW))
+
+
+@admin.message(LC.val, F.text)
+async def lc_in(m: Message, state: FSMContext):
+    ss("lc_code", m.text.strip())
+    ss("lc_posts", q1("SELECT COUNT(*) c FROM posts WHERE status!='deleted'")["c"])
+    await state.clear()
+    await m.answer(f"✅ آخرین کد: <b>{esc(m.text.strip())}</b>", reply_markup=kb(HOME_ROW))
 
 
 # ───────────────────────────── پیام پیوست ─────────────────────────────
@@ -1915,7 +2106,7 @@ def set_panel():
         [B("🔄 عضویت اجباری", "set:fj", style="primary"), B("🔄 ذخیره/فوروارد", "set:prot", style="primary")],
         [B(("✅ " if rot == n else "") + f"رنگ هر {n}", f"set:rot:{n}") for n in (1, 2, 3, 4)],
         [B(("✅ " if sp == n else "") + (f"اسپم {n}" if n else "اسپم خاموش"), f"set:spam:{n}") for n in (5, 8, 15, 0)],
-        [B("👥 ادمین‌ها", "set:adm", style="primary")],
+        [B("👥 ادمین‌ها", "set:adm", style="primary"), B("🔖 آخرین کد", "set:lc", style="primary")],
         HOME_ROW)
 
 
@@ -1941,6 +2132,10 @@ async def set_do(cb: CallbackQuery, state: FSMContext):
         ss("spam_limit", parts[2])
     elif k == "adm":
         await adm_panel(cb)
+        return
+    elif k == "lc":
+        await state.set_state(LC.val)
+        await show(cb, f"آخرین کدی که قبل از ربات گذاشته‌اید را بنویسید.{last_code_line()}", CANCEL_KB)
         return
     t, m = set_panel()
     await show(cb, t, m)
@@ -2028,8 +2223,9 @@ def media_of(m: Message):
     return None, None
 
 
-def quick_after_kb(pid, n):
-    return kb([B("➕ نسخه دوم" if n == 1 else "➕ نسخه بعدی", f"pq:{pid}", style="success")],
+def quick_after_kb(pid, n, sids=None):
+    return kb(*ai_rows(sids or []),
+              [B("➕ نسخه دوم" if n == 1 else "➕ نسخه بعدی", f"pq:{pid}", style="success")],
               [B("🎵 مدیریت پست", f"p:post:{pid}", style="primary"), B("⚡ پست سریع", "p:quick", style="primary")],
               HOME_ROW)
 
@@ -2041,7 +2237,7 @@ QP_HELP = ("نام آهنگ | نام خواننده | کد\n(خواننده و �
 async def qp_start(cb: CallbackQuery, state: FSMContext):
     await state.clear()
     await state.set_state(QP.media)
-    await show(cb, "⚡ <b>پست سریع</b>\nفایل پیش‌نمایش (ویدیو، ویس، آهنگ یا عکس) را بفرستید و توی کپشنش بنویسید:\n"
+    await show(cb, "⚡ <b>پست سریع</b>" + last_code_line() + "\nفایل پیش‌نمایش (ویدیو، ویس، آهنگ یا عکس) را بفرستید و توی کپشنش بنویسید:\n"
                    f"<code>{QP_HELP}</code>", CANCEL_KB)
 
 
@@ -2100,8 +2296,8 @@ async def qp_file(m: Message, state: FSMContext, bot: Bot):
         await wait.edit_text("⚠️ مشکل در انتشار:\n" + "\n".join(esc(e) for e in errs),
                              reply_markup=kb([B("🎵 مدیریت پست", f"p:post:{post_id}")], HOME_ROW))
         return
-    await wait.edit_text(f"✅ منتشر شد\n<b>{esc(title)}</b> · کد: {esc(code)}{note}",
-                         reply_markup=quick_after_kb(post_id, 1))
+    await wait.edit_text(f"✅ منتشر شد\n<b>{esc(title)}</b> · کد: {esc(code)}{note}\n\n{AI_Q}",
+                         reply_markup=quick_after_kb(post_id, 1, post_sids(post_id)))
 
 
 @admin.callback_query(F.data.startswith("pq:"))
